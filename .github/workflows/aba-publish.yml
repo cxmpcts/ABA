@@ -1,0 +1,102 @@
+name: Publish ABA source and Windows build
+on:
+  push:
+    paths:
+      - 'bootstrap/**'
+      - '.github/workflows/aba-publish.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: aba-publish
+  cancel-in-progress: false
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconstruct complete source at pinned upstream revision
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f bootstrap/cumulative.patch ]; then
+            cp bootstrap/cumulative.patch "$RUNNER_TEMP/cumulative.patch"
+            git clone https://github.com/vulnix0x4/a-better-antivirus.git "$RUNNER_TEMP/aba-upstream"
+            git -C "$RUNNER_TEMP/aba-upstream" checkout d0d5564d7212001fd12f8f99963ff7bb1d17a635
+            git -C "$RUNNER_TEMP/aba-upstream" apply --check "$RUNNER_TEMP/cumulative.patch"
+            git -C "$RUNNER_TEMP/aba-upstream" apply "$RUNNER_TEMP/cumulative.patch"
+            cp LICENSE "$RUNNER_TEMP/owner-license"
+            rsync -a --exclude=.git --exclude=.github/workflows/ "$RUNNER_TEMP/aba-upstream/" ./
+            cp "$RUNNER_TEMP/owner-license" LICENSE.cxmpcts
+            mkdir -p docs/upstream-workflows
+            cp "$RUNNER_TEMP/aba-upstream/.github/workflows/"* docs/upstream-workflows/
+            rm bootstrap/cumulative.patch
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -A
+            git commit -m 'Publish complete ABA source with cumulative native reliability improvements'
+            git push origin HEAD:main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  windows:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      GOARCH: amd64
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Generate native resources
+        run: go tool go-winres make --in cmd/aba-native/winres/winres.json --out cmd/aba-native/rsrc --arch amd64
+      - name: Native runtime tests and vet
+        working-directory: cmd/aba-native
+        shell: pwsh
+        run: |
+          go test -count=1 -v ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Focused backend runtime tests
+        run: go test -count=1 ./internal/quarantine ./internal/inspection ./internal/appapi
+      - name: Build native Windows x64 EXE
+        working-directory: cmd/aba-native
+        run: go build -trimpath -ldflags '-s -w -H=windowsgui' -o ../../dist/aba-native.exe .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aba-native-${{ matrix.os }}
+          path: dist/aba-native.exe
+          if-no-files-found: error
+  release:
+    needs: [source, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: aba-native-windows-2022
+          path: release
+      - name: Publish source and EXE
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git archive --format=zip --prefix=aba/ -o release/ABA-Complete-Source.zip HEAD
+          cp docs/NATIVE-RELIABILITY.md release/README.md
+          (cd release && sha256sum aba-native.exe ABA-Complete-Source.zip > SHA256SUMS.txt)
+          gh release create "native-${GITHUB_RUN_NUMBER}" release/* --target '${{ needs.source.outputs.sha }}' --title 'ABA native reliability preview' --notes 'Complete cumulative source and Windows x64 native preview. Automated native and focused backend tests executed on Windows Server 2022 and Windows 11 ARM using x64 emulation. Interactive GUI, installed YARA/Defender integration, and full native feature parity remain unverified. See README for requirements and manual checks.' --prerelease
