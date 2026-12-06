@@ -1,2 +1,19 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# The miner trap's list of mining pools is a release file: the same bytes on
+# every system, so its checksum is the same everywhere.
+internal/minertrap/miner-pools.txt -text
+
+# The desktop app embeds its frontend byte for byte (vendored files are
+# checked against their SHA-256): never convert line endings there.
+cmd/aba-app/frontend/** -text
+
+# The flight recorder's list of real stores' files: storelist.bin is
+# storelist.txt scrambled, byte for byte (a test checks), so neither may change.
+internal/baits/storelist.txt -text
+internal/baits/storelist.bin binary
+
+# The website is checked and dated byte for byte (scripts/sitei18n: each
+# translation is matched against the English page, sitemap dates move with a
+# page's SHA-256): never convert line endings there, or a Windows checkout
+# fails those checks.
+site/** -text
+scripts/sitei18n/** -text

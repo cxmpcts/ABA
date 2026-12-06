@@ -1,0 +1,20 @@
+package main
+
+import "testing"
+
+func TestDefenderToggleChangesOnlyDWORDValue(t *testing.T) {
+	if len(defenderPolicies) != 6 {
+		t.Fatal("expected six policies")
+	}
+	for i := range defenderPolicies {
+		off, on := defenderArgs(i, true), defenderArgs(i, false)
+		if len(off) != 9 || off[0] != "add" || off[4] != "/t" || off[5] != "REG_DWORD" || off[6] != "/d" || off[7] != "1" || on[7] != "0" {
+			t.Fatalf("incorrect command: %v / %v", off, on)
+		}
+		for j := range off {
+			if j != 7 && off[j] != on[j] {
+				t.Fatal("enable changes more than the value")
+			}
+		}
+	}
+}

@@ -1,0 +1,8 @@
+{
+  "name": "aba-build",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Build matching ABA Windows x64 executables using Go",
+  "scripts": { "dist": "node scripts/dist.cjs" },
+  "engines": { "node": ">=18" }
+}

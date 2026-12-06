@@ -1,0 +1,168 @@
+version: 2
+
+project_name: a-better-antivirus
+
+# Windows resources for aba.exe (and so famsvc.exe, the copy the service
+# runs) and aba-app.exe: icons, the app's manifest, and the file properties
+# (Properties > Details) with this release's version (scripts/winres; they're
+# made, not kept in git, so the checkout stays clean). scripts/apphash made
+# them already, from the same tag: the same bytes again, so the app built
+# here is the one whose digest aba.exe carries.
+before:
+  hooks:
+    - go run ./scripts/winres -tag {{ .Tag }}
+
+builds:
+  - id: aba
+    main: ./cmd/aba
+    binary: aba
+    env: [CGO_ENABLED=0]
+    goos: [windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    # The app's digest for each architecture (scripts/apphash, run by the
+    # workflow before GoReleaser): aba.exe installs only the aba-app.exe of
+    # its own release, whatever else is put next to it. A release fails here
+    # without them (GoReleaser refuses an unset .Env), and installer/build
+    # checks GoReleaser's own app builds match.
+    ldflags:
+      - "-s -w -X main.version={{.Tag}} -X github.com/vulnix0x4/a-better-antivirus/internal/install.appSHA256=amd64:{{ .Env.ABA_APP_SHA256_AMD64 }},arm64:{{ .Env.ABA_APP_SHA256_ARM64 }}"
+    # ABA-Setup.exe, the click-through installer, carries both aba.exe files
+    # (and both aba-app.exe files, below).
+    # Each build hands its finished binary to installer/build; the last of the
+    # four to arrive compiles the installer (Inno Setup) into dist/installer.
+    # So the installer holds the same bytes as the aba_<tag>_windows_<arch>.exe
+    # and aba-app_<tag>_windows_<arch>.exe downloads, and it exists before the
+    # checksums are made and signed.
+    # When the release job sets up code signing (ABA_WINDOWS_SIGNING), the
+    # same hook signs each aba.exe in place and then ABA-Setup.exe, so the
+    # zips and checksums are of signed files (docs/windows-signing.md).
+    hooks:
+      post:
+        - cmd: go run ./installer/build -arch {{ .Arch }} -bin "{{ .Path }}" -version {{ .Tag }}
+          # `go run` must build for this machine, not for the target above.
+          env: [GOOS=, GOARCH=]
+          output: true
+
+  # The desktop app (cmd/aba-app, a Go module of its own so Wails stays out of
+  # aba.exe): a windowed program (-H=windowsgui), CGO off like aba.exe. Its
+  # manifest, icon and file properties are the rsrc_windows_<arch>.syso files
+  # next to it (made by scripts/winres, see before: above).
+  # ABA-Setup.exe carries both builds too, so they go through the same hook.
+  - id: aba-app
+    dir: cmd/aba-app
+    main: .
+    binary: aba-app
+    env: [CGO_ENABLED=0]
+    goos: [windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    tags: [desktop, production]
+    ldflags: ["-s -w -H=windowsgui -X main.version={{.Tag}}"]
+    hooks:
+      post:
+        - cmd: go run ./installer/build -app -arch {{ .Arch }} -bin "{{ .Path }}" -version {{ .Tag }}
+          env: [GOOS=, GOARCH=]
+          output: true
+
+archives:
+  # Plain .exe downloads: the simplest thing to double-click.
+  - id: exe
+    ids: [aba]
+    formats: [binary]
+    name_template: "aba_{{ .Tag }}_windows_{{ .Arch }}"
+  - id: zip
+    ids: [aba]
+    formats: [zip]
+    name_template: "aba_{{ .Tag }}_windows_{{ .Arch }}"
+    files: [README.md, LICENSE]
+  # The desktop app: aba-app_<tag>_windows_<arch>.exe, in SHA256SUMS.txt
+  # like aba.exe, which is how updates and install.ps1 check it.
+  - id: app
+    ids: [aba-app]
+    formats: [binary]
+    name_template: "aba-app_{{ .Tag }}_windows_{{ .Arch }}"
+
+checksum:
+  name_template: "SHA256SUMS.txt"
+  algorithm: sha256
+  # The installer's hash goes in the same signed list as everything else, and
+  # so does the miner trap's list of mining pools: plain data that installed
+  # copies (and `aba update`) check against this list like the program.
+  extra_files:
+    - glob: ./dist/installer/ABA-Setup.exe
+    - glob: ./internal/minertrap/miner-pools.txt
+
+# Sign the checksum list with the release key (ed25519). ABA's auto-updater
+# refuses any release whose SHA256SUMS.txt signature doesn't verify.
+signs:
+  - id: checksums
+    artifacts: checksum
+    cmd: go
+    args: ["run", "./scripts/sign", "${artifact}", "${signature}"]
+    signature: "${artifact}.sig"
+
+release:
+  # A beta (v1.2.3-beta.4, docs/beta.md) is published as a pre-release and
+  # never as "Latest": the website's releases/latest links, install.ps1,
+  # install.sh and every PC on the stable channel keep getting the release.
+  prerelease: auto
+  make_latest: "{{ if .Prerelease }}false{{ else }}true{{ end }}"
+  # No version in the name: the website links to
+  # releases/latest/download/ABA-Setup.exe, which must keep working.
+  extra_files:
+    - glob: ./dist/installer/ABA-Setup.exe
+    - glob: ./internal/minertrap/miner-pools.txt
+  header: |
+    ## A Better Antivirus {{ .Tag }}
+    {{- if .Prerelease }}
+
+    > **This is a beta.** It goes to PCs that chose to get new versions early (Settings → Updates in the app,
+    > or `aba update channel beta`), a few days before the release. It's signed and checked exactly like a release.
+    > For everyone else: the latest release is at [releases/latest](https://github.com/vulnix0x4/a-better-antivirus/releases/latest).
+    {{- end }}
+
+    > It's not an antivirus. It's a better one.
+
+    Plants fake passwords, wallets and app data that honest software has no reason to read, and freezes
+    whatever touches them. [abetterantivirus.com](https://abetterantivirus.com)
+
+    **Windows 10/11** (x64 and ARM): download `ABA-Setup.exe` below, double-click it and follow the steps.
+    Or in PowerShell (downloads this release, checks its signature and hash, runs the guided setup):
+    ```powershell
+    irm https://raw.githubusercontent.com/vulnix0x4/a-better-antivirus/main/install.ps1 | iex
+    ```
+
+    **macOS 14 or newer** (early; Apple silicon and Intel): download `ABA-macOS.pkg` below. It isn't
+    code-signed: if macOS won't open it, click "Open Anyway" in System Settings → Privacy & Security (check its
+    hash against `SHA256SUMS-macos.txt` first). ABA needs Full Disk Access: switch it on for "File Access Monitor"
+    in System Settings.
+
+    **Linux** (early; needs systemd): checks the release's signature, then runs the setup:
+    ```sh
+    curl -fsSL https://raw.githubusercontent.com/vulnix0x4/a-better-antivirus/main/install.sh | sh
+    ```
+    or use the `.deb`, `.rpm` or tarball below.
+
+    Then try it safely with `aba test`. {{ if .Prerelease }}On the beta channel with automatic updates on? You'll get
+    this version within a day, or run `aba update` now.{{ else }}Already installed with automatic updates on? You'll get
+    this version within a day, or run `aba update` now.{{ end }} What's new: [CHANGELOG.md](https://github.com/vulnix0x4/a-better-antivirus/blob/main/CHANGELOG.md).
+
+    [Watch it catch a real Discord token stealer (47 s video)](https://github.com/vulnix0x4/a-better-antivirus/blob/main/docs/demo.mp4)
+  footer: |
+    **Verify a manual download** before running it:
+    ```powershell
+    (Get-FileHash .\ABA-Setup.exe -Algorithm SHA256).Hash
+    ```
+    and compare with `SHA256SUMS.txt` (the same goes for `aba_{{ .Tag }}_windows_amd64.exe`; `ABA-Setup.exe` holds
+    exactly the two `aba_{{ .Tag }}_windows_*.exe` files and the two `aba-app_{{ .Tag }}_windows_*.exe` files (the ABA app), installs the ones for your PC, and also holds `miner-pools.txt`, the miner trap's list of mining pools). `SHA256SUMS.txt.sig` is the ed25519 signature the auto-updater checks
+    before installing anything.
+    {{- if isEnvSet "ABA_WINDOWS_SIGNING" }} The Windows programs are also code-signed: Properties → Digital Signatures
+    shows who signed them. SmartScreen may still warn about a new version for a while: check the hash, then click
+    "More info" → "Run anyway".
+    {{- else }} Releases aren't code-signed yet, so Windows SmartScreen may warn: click
+    "More info" → "Run anyway" only if the hash matches.
+    {{- end }}
+
+changelog:
+  use: github
